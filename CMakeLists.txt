@@ -102,9 +102,9 @@ set(LEDGER_CORE_SOURCES
     src/engine/ledger_engine.cpp
 
     # Phase 4: protocol/
-    # src/protocol/parser.cpp
-    # src/protocol/formatter.cpp
-    # src/protocol/command_dispatcher.cpp
+    src/protocol/parser.cpp
+    src/protocol/formatter.cpp
+    src/protocol/command_dispatcher.cpp
 
     # Phase 5: net/
     # src/net/socket.cpp

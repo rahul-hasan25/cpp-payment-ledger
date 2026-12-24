@@ -5,6 +5,9 @@
 #include "crypto/hash_chain.hpp"
 #include "crypto/sha256.hpp"
 #include "engine/ledger_engine.hpp"
+#include "protocol/command_dispatcher.hpp"
+#include "protocol/formatter.hpp"
+#include "protocol/parser.hpp"
 #include "storage/sqlite_ledger_repository.hpp"
 #include "storage/sqlite_raii.hpp"
 
@@ -910,6 +913,210 @@ void test_aml_threshold_velocity_and_rollback() {
     CHECK_EQ(verify.value().checked_count, int64_t{7});  // 1 OPENING + 6 TRANSFER.
 }
 
+void test_protocol_parser_all_commands_and_edge_cases() {
+    using namespace ledger::protocol;
+
+    // Valid commands + case-normalized verbs + case-sensitive account IDs.
+    {
+        auto p = parse_command("  ping \t ");
+        CHECK_TRUE(p.ok());
+        CHECK_TRUE(std::holds_alternative<PingCommand>(p.value()));
+    }
+    {
+        auto p = parse_command("create_acc Alice_01");
+        CHECK_TRUE(p.ok());
+        const auto& c = std::get<CreateAccountCommand>(p.value());
+        CHECK_EQ(c.account_id, std::string("Alice_01"));
+        CHECK_EQ(c.initial_balance_minor, int64_t{0});
+    }
+    {
+        auto p = parse_command("CREATE_ACC alice-2 9223372036854775807");
+        CHECK_TRUE(p.ok());
+        const auto& c = std::get<CreateAccountCommand>(p.value());
+        CHECK_EQ(c.account_id, std::string("alice-2"));
+        CHECK_EQ(c.initial_balance_minor, std::numeric_limits<int64_t>::max());
+    }
+    {
+        auto p = parse_command("balance Alice");
+        CHECK_TRUE(p.ok());
+        CHECK_EQ(std::get<BalanceCommand>(p.value()).account_id, std::string("Alice"));
+    }
+    {
+        auto p = parse_command("TrAnSfEr Alice alice 25");
+        CHECK_TRUE(p.ok());
+        const auto& c = std::get<TransferCommand>(p.value());
+        CHECK_EQ(c.from_account, std::string("Alice"));
+        CHECK_EQ(c.to_account, std::string("alice"));
+        CHECK_EQ(c.amount_minor, int64_t{25});
+    }
+    {
+        auto p = parse_command("HISTORY alice");
+        CHECK_TRUE(p.ok());
+        CHECK_EQ(std::get<HistoryCommand>(p.value()).limit, int{50});
+    }
+    {
+        auto p = parse_command("HISTORY alice 500");
+        CHECK_TRUE(p.ok());
+        CHECK_EQ(std::get<HistoryCommand>(p.value()).limit, int{500});
+    }
+    {
+        auto p = parse_command("verify_ledger");
+        CHECK_TRUE(p.ok());
+        CHECK_TRUE(std::holds_alternative<VerifyLedgerCommand>(p.value()));
+    }
+    {
+        auto p = parse_command("flags 1");
+        CHECK_TRUE(p.ok());
+        CHECK_EQ(std::get<FlagsCommand>(p.value()).limit, int{1});
+    }
+    {
+        auto p = parse_command("quit");
+        CHECK_TRUE(p.ok());
+        CHECK_TRUE(std::holds_alternative<QuitCommand>(p.value()));
+    }
+
+    // Invalid request bytes (embedded NUL, CR, LF, DEL, non-ASCII).
+    const std::string with_nul("PING\0EXTRA", 10);
+    CHECK_EQ(parse_command(with_nul).error().code, ErrorCode::InvalidRequest);
+    CHECK_EQ(parse_command("PING\r").error().code, ErrorCode::InvalidRequest);
+    CHECK_EQ(parse_command("PING\n").error().code, ErrorCode::InvalidRequest);
+    CHECK_EQ(parse_command("PING\x7F").error().code, ErrorCode::InvalidRequest);
+    CHECK_EQ(parse_command("BALANCE caf\xC3\xA9").error().code, ErrorCode::InvalidRequest);
+
+    // Empty & unknown commands.
+    CHECK_EQ(parse_command("").error().code, ErrorCode::EmptyCommand);
+    CHECK_EQ(parse_command("   \t  ").error().code, ErrorCode::EmptyCommand);
+    CHECK_EQ(parse_command("DROP_TABLE accounts").error().code, ErrorCode::UnknownCommand);
+
+    // Syntax errors (missing or trailing arguments).
+    CHECK_EQ(parse_command("PING extra").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("QUIT now").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("VERIFY_LEDGER 1").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("CREATE_ACC").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("CREATE_ACC a 1 2").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("BALANCE").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("TRANSFER a b").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("TRANSFER a b 1 extra").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("HISTORY a 10 extra").error().code, ErrorCode::InvalidSyntax);
+    CHECK_EQ(parse_command("FLAGS 10 extra").error().code, ErrorCode::InvalidSyntax);
+
+    // Account ID validation.
+    CHECK_EQ(parse_command("CREATE_ACC bad!id 10").error().code, ErrorCode::InvalidAccountId);
+    CHECK_EQ(parse_command("CREATE_ACC " + std::string(33, 'a')).error().code, ErrorCode::InvalidAccountId);
+
+    // Self-transfer.
+    CHECK_EQ(parse_command("TRANSFER alice alice 10").error().code, ErrorCode::SelfTransfer);
+
+    // Strict integer amount parsing.
+    CHECK_EQ(parse_command("TRANSFER a b 0").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("TRANSFER a b -1").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("TRANSFER a b +10").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("TRANSFER a b 10.50").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("TRANSFER a b 0x10").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("TRANSFER a b 100abc").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("TRANSFER a b 9223372036854775808").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("CREATE_ACC a -1").error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(parse_command("CREATE_ACC a 9223372036854775808").error().code, ErrorCode::InvalidAmount);
+
+    // Limit validation.
+    CHECK_EQ(parse_command("HISTORY a 0").error().code, ErrorCode::InvalidLimit);
+    CHECK_EQ(parse_command("HISTORY a 501").error().code, ErrorCode::InvalidLimit);
+    CHECK_EQ(parse_command("FLAGS 0").error().code, ErrorCode::InvalidLimit);
+    CHECK_EQ(parse_command("FLAGS 501").error().code, ErrorCode::InvalidLimit);
+    CHECK_EQ(parse_command("FLAGS -5").error().code, ErrorCode::InvalidLimit);
+    CHECK_EQ(parse_command("FLAGS abc").error().code, ErrorCode::InvalidLimit);
+    CHECK_EQ(parse_command("FLAGS 99999999999999999999").error().code, ErrorCode::InvalidLimit);
+}
+
+void test_protocol_formatter_and_dispatcher_wire_output() {
+    using namespace ledger::protocol;
+
+    TempDbFile temp("protocol_dispatch");
+    ledger::EngineConfig cfg = make_test_config(temp.str());
+    cfg.high_amount_threshold_minor = 500;
+    cfg.max_tx_per_window = 5;
+    std::atomic<int64_t> fake_now{1700000000000};
+
+    auto repo_res = SqliteLedgerRepository::open(cfg.db_path, cfg.read_pool_size);
+    CHECK_TRUE(repo_res.ok());
+    ledger::LedgerEngine engine(
+        std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())),
+        cfg,
+        [&fake_now]() { return fake_now.load(); }
+    );
+    CommandDispatcher dispatcher(engine);
+
+    // PING
+    auto ping = dispatcher.dispatch_line("PING");
+    CHECK_EQ(ping.wire_response, std::string("OK PING PONG\n"));
+    CHECK_TRUE(!ping.close_connection);
+
+    // CREATE_ACC (zero & funded)
+    CHECK_EQ(
+        dispatcher.dispatch_line("CREATE_ACC bob").wire_response,
+        std::string("OK CREATE_ACC account=bob balance=0 opening_tx=NONE\n")
+    );
+    CHECK_EQ(
+        dispatcher.dispatch_line("CREATE_ACC alice 1000").wire_response,
+        std::string("OK CREATE_ACC account=alice balance=1000 opening_tx=1\n")
+    );
+
+    // BALANCE
+    CHECK_EQ(
+        dispatcher.dispatch_line("BALANCE alice").wire_response,
+        std::string("OK BALANCE account=alice balance=1000\n")
+    );
+
+    // TRANSFER (flagged HIGH_AMOUNT)
+    auto xfer = dispatcher.dispatch_line("TRANSFER alice bob 600");
+    CHECK_TRUE(xfer.wire_response.rfind(
+        "OK TRANSFER tx_id=2 from=alice to=bob amount=600 from_balance=400 to_balance=600 "
+        "status=FLAGGED reason=HIGH_AMOUNT hash=",
+        0
+    ) == 0);
+    CHECK_EQ(xfer.wire_response.back(), '\n');
+
+    // HISTORY
+    auto hist = dispatcher.dispatch_line("HISTORY alice 10");
+    CHECK_TRUE(hist.wire_response.rfind("OK HISTORY account=alice count=2\nTX id=2 type=TRANSFER from=alice to=bob amount=600 status=FLAGGED reason=HIGH_AMOUNT ts=1700000000000 hash=", 0) == 0);
+    CHECK_TRUE(hist.wire_response.find("\nTX id=1 type=OPENING from=NONE to=alice amount=1000 status=CLEARED reason=NONE ts=1700000000000 hash=") != std::string::npos);
+    CHECK_TRUE(hist.wire_response.size() >= 4 && hist.wire_response.substr(hist.wire_response.size() - 4) == "END\n");
+
+    // FLAGS
+    auto flags = dispatcher.dispatch_line("FLAGS 10");
+    CHECK_TRUE(flags.wire_response.rfind("OK FLAGS count=1\nTX id=2 type=TRANSFER ", 0) == 0);
+    CHECK_TRUE(flags.wire_response.substr(flags.wire_response.size() - 4) == "END\n");
+
+    // VERIFY_LEDGER valid
+    auto verify_ok = dispatcher.dispatch_line("VERIFY_LEDGER");
+    CHECK_TRUE(verify_ok.wire_response.rfind("OK VERIFY_LEDGER VALID count=2 head=", 0) == 0);
+
+    // QUIT
+    auto quit = dispatcher.dispatch_line("QUIT");
+    CHECK_EQ(quit.wire_response, std::string("OK QUIT BYE\n"));
+    CHECK_TRUE(quit.close_connection);
+
+    // Error formatting sanitizes CR/LF injection.
+    CHECK_EQ(
+        format_error(ledger::Error{ErrorCode::InternalError, "line1\r\nline2"}),
+        std::string("ERR INTERNAL_ERROR line1  line2\n")
+    );
+
+    // Tamper DB and verify TAMPERED wire format.
+    {
+        auto db_res = SqliteDb::open(temp.str(), SQLITE_OPEN_READWRITE);
+        CHECK_TRUE(db_res.ok());
+        CHECK_TRUE(db_res.value().exec("UPDATE transactions SET amount_minor = 1 WHERE id = 2;").ok());
+    }
+    auto verify_bad = dispatcher.dispatch_line("VERIFY_LEDGER");
+    CHECK_TRUE(verify_bad.wire_response.rfind(
+        "OK VERIFY_LEDGER TAMPERED tx_id=2 reason=HASH_MISMATCH checked=2 expected=",
+        0
+    ) == 0);
+    CHECK_TRUE(verify_bad.wire_response.find(" actual=") != std::string::npos);
+    CHECK_EQ(verify_bad.wire_response.back(), '\n');
+}
+
 void run_test(const char* name, void (*fn)()) {
     try {
         fn();
@@ -938,11 +1145,13 @@ int main() {
     run_test("deadlock_bidirectional_stress", test_deadlock_bidirectional_stress);
     run_test("hash_chain_tamper_detection", test_hash_chain_tamper_detection);
     run_test("aml_threshold_velocity_and_rollback", test_aml_threshold_velocity_and_rollback);
+    run_test("protocol_parser_all_commands_and_edge_cases", test_protocol_parser_all_commands_and_edge_cases);
+    run_test("protocol_formatter_and_dispatcher_wire_output", test_protocol_formatter_and_dispatcher_wire_output);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";
         return 1;
     }
-    std::cout << "All Phase 1-3 tests passed.\n";
+    std::cout << "All Phase 1-4 tests passed.\n";
     return 0;
 }
