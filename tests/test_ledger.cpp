@@ -5,12 +5,16 @@
 #include "crypto/hash_chain.hpp"
 #include "crypto/sha256.hpp"
 #include "engine/ledger_engine.hpp"
+#include "net/line_reader.hpp"
+#include "net/socket.hpp"
+#include "net/tcp_server.hpp"
 #include "protocol/command_dispatcher.hpp"
 #include "protocol/formatter.hpp"
 #include "protocol/parser.hpp"
 #include "storage/sqlite_ledger_repository.hpp"
 #include "storage/sqlite_raii.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1117,6 +1121,235 @@ void test_protocol_formatter_and_dispatcher_wire_output() {
     CHECK_EQ(verify_bad.wire_response.back(), '\n');
 }
 
+std::string recv_line_from_socket(const ledger::net::TcpSocket& sock, ledger::net::LineReader& reader) {
+    std::array<char, 1024> buf{};
+    while (true) {
+        auto next = reader.next_line();
+        if (next.status == ledger::net::LineStatus::LineReady) {
+            return next.line;
+        }
+        if (next.status != ledger::net::LineStatus::NeedMoreData) {
+            throw TestFailure("unexpected LineReader status in TCP test");
+        }
+        std::size_t n = 0;
+        const auto st = sock.recv_some(buf.data(), buf.size(), n);
+        if (st != ledger::net::RecvStatus::Data) {
+            throw TestFailure("socket recv failed or closed unexpectedly in TCP test");
+        }
+        reader.feed(buf.data(), n);
+    }
+}
+
+void test_line_reader_framing_edge_cases() {
+    using ledger::net::LineReader;
+    using ledger::net::LineStatus;
+
+    // 1. 1-byte chunked partial delivery with CRLF.
+    {
+        LineReader reader;
+        const std::string msg = "PING\r\n";
+        for (std::size_t i = 0; i + 1 < msg.size(); ++i) {
+            reader.feed(msg.data() + i, 1);
+            CHECK_EQ(reader.next_line().status, LineStatus::NeedMoreData);
+        }
+        reader.feed(msg.data() + msg.size() - 1, 1);
+        auto res = reader.next_line();
+        CHECK_EQ(res.status, LineStatus::LineReady);
+        CHECK_EQ(res.line, std::string("PING"));
+        CHECK_EQ(reader.next_line().status, LineStatus::NeedMoreData);
+    }
+
+    // 2. Coalesced multi-line packet mixing LF and CRLF.
+    {
+        LineReader reader;
+        reader.feed("PING\nBALANCE alice\r\nQUIT\n");
+        auto l1 = reader.next_line();
+        auto l2 = reader.next_line();
+        auto l3 = reader.next_line();
+        auto l4 = reader.next_line();
+        CHECK_EQ(l1.status, LineStatus::LineReady);
+        CHECK_EQ(l1.line, std::string("PING"));
+        CHECK_EQ(l2.status, LineStatus::LineReady);
+        CHECK_EQ(l2.line, std::string("BALANCE alice"));
+        CHECK_EQ(l3.status, LineStatus::LineReady);
+        CHECK_EQ(l3.line, std::string("QUIT"));
+        CHECK_EQ(l4.status, LineStatus::NeedMoreData);
+    }
+
+    // 3. Exact 4096-byte payload + CRLF succeeds; 4097-byte payload triggers LineTooLong.
+    {
+        LineReader reader;
+        const std::string exact = std::string(LineReader::kMaxLineLength, 'A') + "\r\n";
+        reader.feed(exact);
+        auto ok = reader.next_line();
+        CHECK_EQ(ok.status, LineStatus::LineReady);
+        CHECK_EQ(ok.line.size(), LineReader::kMaxLineLength);
+
+        const std::string too_big(LineReader::kMaxLineLength + 1, 'B');
+        reader.feed(too_big);
+        CHECK_EQ(reader.next_line().status, LineStatus::LineTooLong);
+
+        const std::string huge(LineReader::kMaxLineLength + 500, 'C');
+        reader.feed(huge);
+        CHECK_EQ(reader.next_line().status, LineStatus::LineTooLong);
+    }
+
+    // 4. Embedded NUL rejected (both before newline and with newline).
+    {
+        LineReader reader;
+        const std::string nul_partial("PI\0NG", 5);
+        reader.feed(nul_partial);
+        CHECK_EQ(reader.next_line().status, LineStatus::InvalidRequest);
+
+        const std::string nul_line("PI\0NG\n", 6);
+        reader.feed(nul_line);
+        CHECK_EQ(reader.next_line().status, LineStatus::InvalidRequest);
+    }
+}
+
+void test_tcp_server_end_to_end_and_concurrency() {
+    using ledger::net::LineReader;
+    using ledger::net::ServerConfig;
+    using ledger::net::SocketRuntime;
+    using ledger::net::TcpServer;
+    using ledger::net::TcpSocket;
+
+    SocketRuntime runtime;
+    CHECK_TRUE(runtime.ok());
+
+    TempDbFile temp("tcp_e2e");
+    ledger::EngineConfig engine_cfg = make_test_config(temp.str());
+    engine_cfg.high_amount_threshold_minor = 500;
+    engine_cfg.max_tx_per_window = 10;
+
+    auto repo_res = SqliteLedgerRepository::open(engine_cfg.db_path, engine_cfg.read_pool_size);
+    CHECK_TRUE(repo_res.ok());
+    ledger::LedgerEngine engine(
+        std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())),
+        engine_cfg
+    );
+
+    ServerConfig server_cfg;
+    server_cfg.host = "127.0.0.1";
+    server_cfg.port = 0;  // Ephemeral port assigned by OS.
+    server_cfg.worker_threads = 4;
+    server_cfg.max_connections = 4;
+    server_cfg.accept_poll_ms = 50;
+    server_cfg.client_idle_timeout_ms = 5000;
+
+    TcpServer server(server_cfg, engine);
+    CHECK_TRUE(server.start().ok());
+    const uint16_t port = server.bound_port();
+    CHECK_TRUE(port > 0);
+
+    // Client 1: full command flow including multi-line HISTORY and FLAGS.
+    {
+        auto c_res = TcpSocket::connect_tcp("127.0.0.1", port);
+        CHECK_TRUE(c_res.ok());
+        TcpSocket client = std::move(c_res.value());
+        CHECK_TRUE(client.set_recv_timeout(5000).ok());
+        LineReader reader;
+
+        CHECK_TRUE(client.send_all("PING\r\n").ok());
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("OK PING PONG"));
+
+        CHECK_TRUE(client.send_all("CREATE_ACC alice 1000\nCREATE_ACC bob 0\n").ok());
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("OK CREATE_ACC account=alice balance=1000 opening_tx=1"));
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("OK CREATE_ACC account=bob balance=0 opening_tx=NONE"));
+
+        CHECK_TRUE(client.send_all("TRANSFER alice bob 600\n").ok());
+        const std::string xfer = recv_line_from_socket(client, reader);
+        CHECK_TRUE(xfer.rfind("OK TRANSFER tx_id=2 from=alice to=bob amount=600 from_balance=400 to_balance=600 status=FLAGGED reason=HIGH_AMOUNT hash=", 0) == 0);
+
+        CHECK_TRUE(client.send_all("HISTORY alice 10\n").ok());
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("OK HISTORY account=alice count=2"));
+        CHECK_TRUE(recv_line_from_socket(client, reader).rfind("TX id=2 ", 0) == 0);
+        CHECK_TRUE(recv_line_from_socket(client, reader).rfind("TX id=1 ", 0) == 0);
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("END"));
+
+        CHECK_TRUE(client.send_all("FLAGS 10\n").ok());
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("OK FLAGS count=1"));
+        CHECK_TRUE(recv_line_from_socket(client, reader).rfind("TX id=2 ", 0) == 0);
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("END"));
+
+        CHECK_TRUE(client.send_all("VERIFY_LEDGER\n").ok());
+        CHECK_TRUE(recv_line_from_socket(client, reader).rfind("OK VERIFY_LEDGER VALID count=2 head=", 0) == 0);
+
+        CHECK_TRUE(client.send_all("QUIT\n").ok());
+        CHECK_EQ(recv_line_from_socket(client, reader), std::string("OK QUIT BYE"));
+    }
+
+    // Concurrent clients firing simultaneous transfers over loopback TCP.
+    {
+        constexpr std::size_t kClients = 4;
+        StartBarrier barrier(kClients);
+        std::atomic<int> ok_count{0};
+        std::atomic<int> fail_count{0};
+
+        std::vector<std::thread> clients;
+        clients.reserve(kClients);
+        for (std::size_t i = 0; i < kClients; ++i) {
+            clients.emplace_back([&]() {
+                auto c_res = TcpSocket::connect_tcp("127.0.0.1", port);
+                if (!c_res.ok()) {
+                    ++fail_count;
+                    return;
+                }
+                TcpSocket sock = std::move(c_res.value());
+                (void)sock.set_recv_timeout(5000);
+                LineReader reader;
+                barrier.arrive_and_wait();
+                if (!sock.send_all("TRANSFER alice bob 100\nQUIT\n").ok()) {
+                    ++fail_count;
+                    return;
+                }
+                const std::string reply = recv_line_from_socket(sock, reader);
+                const std::string bye = recv_line_from_socket(sock, reader);
+                if (reply.rfind("OK TRANSFER ", 0) == 0 && bye == "OK QUIT BYE") {
+                    ++ok_count;
+                } else {
+                    ++fail_count;
+                }
+            });
+        }
+        for (auto& t : clients) {
+            t.join();
+        }
+        CHECK_EQ(fail_count.load(), 0);
+        CHECK_EQ(ok_count.load(), static_cast<int>(kClients));
+        CHECK_EQ(engine.get_balance("alice").value().balance_minor, int64_t{0});
+        CHECK_EQ(engine.get_balance("bob").value().balance_minor, int64_t{1000});
+        CHECK_TRUE(engine.verify_ledger().value().valid);
+    }
+
+    // Oversized line triggers ERR LINE_TOO_LONG.
+    {
+        auto c_res = TcpSocket::connect_tcp("127.0.0.1", port);
+        CHECK_TRUE(c_res.ok());
+        TcpSocket sock = std::move(c_res.value());
+        CHECK_TRUE(sock.set_recv_timeout(5000).ok());
+        LineReader reader;
+        const std::string oversize(LineReader::kMaxLineLength + 10, 'X');
+        CHECK_TRUE(sock.send_all(oversize + "\n").ok());
+        const std::string reply = recv_line_from_socket(sock, reader);
+        CHECK_TRUE(reply.rfind("ERR LINE_TOO_LONG ", 0) == 0);
+    }
+
+    // Graceful shutdown with an idle connected client completes promptly.
+    {
+        auto idle_res = TcpSocket::connect_tcp("127.0.0.1", port);
+        CHECK_TRUE(idle_res.ok());
+        TcpSocket idle_client = std::move(idle_res.value());
+        CHECK_TRUE(idle_client.set_recv_timeout(5000).ok());
+        LineReader reader;
+        CHECK_TRUE(idle_client.send_all("PING\n").ok());
+        CHECK_EQ(recv_line_from_socket(idle_client, reader), std::string("OK PING PONG"));
+
+        server.stop();
+        CHECK_TRUE(!server.is_running());
+    }
+}
+
 void run_test(const char* name, void (*fn)()) {
     try {
         fn();
@@ -1147,11 +1380,13 @@ int main() {
     run_test("aml_threshold_velocity_and_rollback", test_aml_threshold_velocity_and_rollback);
     run_test("protocol_parser_all_commands_and_edge_cases", test_protocol_parser_all_commands_and_edge_cases);
     run_test("protocol_formatter_and_dispatcher_wire_output", test_protocol_formatter_and_dispatcher_wire_output);
+    run_test("line_reader_framing_edge_cases", test_line_reader_framing_edge_cases);
+    run_test("tcp_server_end_to_end_and_concurrency", test_tcp_server_end_to_end_and_concurrency);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";
         return 1;
     }
-    std::cout << "All Phase 1-4 tests passed.\n";
+    std::cout << "All Phase 1-5 tests passed.\n";
     return 0;
 }
