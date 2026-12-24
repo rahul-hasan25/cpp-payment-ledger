@@ -70,6 +70,11 @@ function(ledger_configure_target target_name)
         target_compile_options(${target_name} PRIVATE
             -Wall -Wextra -Wpedantic -Wshadow -Wconversion
         )
+        # GCC emits known false-positive -Wmaybe-uninitialized warnings inside libstdc++
+        # std::variant storage under -O2/-O3; -Wuninitialized remains enabled.
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${target_name} PRIVATE -Wno-maybe-uninitialized)
+        endif()
         if(LEDGER_WARNINGS_AS_ERRORS)
             target_compile_options(${target_name} PRIVATE -Werror)
         endif()
