@@ -91,7 +91,7 @@ endfunction()
 # ---------------------------------------------------------------------------
 set(LEDGER_CORE_SOURCES
     # Phase 1: storage/
-    # src/storage/sqlite_ledger_repository.cpp
+    src/storage/sqlite_ledger_repository.cpp
 
     # Phase 2: crypto/
     # src/crypto/sha256.cpp
