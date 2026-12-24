@@ -99,7 +99,7 @@ set(LEDGER_CORE_SOURCES
 
     # Phase 3: aml/ & engine/
     src/aml/compliance_rules.cpp
-    # src/engine/ledger_engine.cpp
+    src/engine/ledger_engine.cpp
 
     # Phase 4: protocol/
     # src/protocol/parser.cpp
