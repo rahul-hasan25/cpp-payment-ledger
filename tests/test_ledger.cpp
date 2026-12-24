@@ -1,20 +1,28 @@
+#include "aml/compliance_rules.hpp"
 #include "common/error.hpp"
 #include "common/time_util.hpp"
 #include "common/types.hpp"
 #include "crypto/hash_chain.hpp"
 #include "crypto/sha256.hpp"
+#include "engine/ledger_engine.hpp"
 #include "storage/sqlite_ledger_repository.hpp"
 #include "storage/sqlite_raii.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -512,6 +520,396 @@ void test_constant_time_hex_equal() {
     CHECK_TRUE(constant_time_hex_equal("", ""));
 }
 
+class StartBarrier {
+public:
+    explicit StartBarrier(std::size_t parties) : remaining_(parties) {}
+
+    void arrive_and_wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const std::size_t gen = generation_;
+        if (--remaining_ == 0) {
+            ++generation_;
+            cv_.notify_all();
+        } else {
+            cv_.wait(lock, [this, gen]() { return generation_ != gen; });
+        }
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::size_t remaining_ = 0;
+    std::size_t generation_ = 0;
+};
+
+ledger::EngineConfig make_test_config(const std::string& db_path) {
+    ledger::EngineConfig cfg;
+    cfg.db_path = db_path;
+    cfg.read_pool_size = 4;
+    cfg.high_amount_threshold_minor = 100000;
+    cfg.max_tx_per_window = 5;
+    cfg.velocity_window_ms = 60000;
+    return cfg;
+}
+
+std::pair<std::string, std::string> find_colliding_stripe_accounts() {
+    for (int i = 0; i < 5000; ++i) {
+        const std::string a = "acct_a_" + std::to_string(i);
+        const std::size_t target = ledger::LedgerEngine::stripe_index(a);
+        for (int j = i + 1; j < 5000; ++j) {
+            const std::string b = "acct_b_" + std::to_string(j);
+            if (ledger::LedgerEngine::stripe_index(b) == target) {
+                return {a, b};
+            }
+        }
+    }
+    throw TestFailure("could not find two account IDs colliding on the same FNV-1a stripe");
+}
+
+void test_engine_validation_and_overflow() {
+    TempDbFile temp("engine_validation");
+    const auto cfg = make_test_config(temp.str());
+    auto repo_res = SqliteLedgerRepository::open(cfg.db_path, cfg.read_pool_size);
+    CHECK_TRUE(repo_res.ok());
+    ledger::LedgerEngine engine(std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())), cfg);
+
+    // Empty ledger verifies cleanly.
+    auto empty_verify = engine.verify_ledger();
+    CHECK_TRUE(empty_verify.ok());
+    CHECK_TRUE(empty_verify.value().valid);
+    CHECK_EQ(empty_verify.value().checked_count, int64_t{0});
+    CHECK_EQ(empty_verify.value().head_hash, std::string(ledger::kGenesisHash));
+
+    // Invalid account IDs and negative opening balance.
+    CHECK_EQ(engine.create_account("", 0).error().code, ErrorCode::InvalidAccountId);
+    CHECK_EQ(engine.create_account("bad space", 0).error().code, ErrorCode::InvalidAccountId);
+    CHECK_EQ(engine.create_account(std::string(33, 'x'), 0).error().code, ErrorCode::InvalidAccountId);
+    CHECK_EQ(engine.create_account("alice", -5).error().code, ErrorCode::InvalidAmount);
+
+    // Zero-balance creation does not add an OPENING row; positive balance does.
+    auto zero_acc = engine.create_account("zero", 0);
+    CHECK_TRUE(zero_acc.ok());
+    CHECK_TRUE(!zero_acc.value().opening_tx_id.has_value());
+
+    auto alice_acc = engine.create_account("alice", 100);
+    CHECK_TRUE(alice_acc.ok());
+    CHECK_TRUE(alice_acc.value().opening_tx_id.has_value());
+    CHECK_EQ(*alice_acc.value().opening_tx_id, int64_t{1});
+
+    CHECK_EQ(engine.create_account("alice", 10).error().code, ErrorCode::AccountExists);
+
+    // Transfer validation rules.
+    CHECK_EQ(engine.transfer("alice", "alice", 10).error().code, ErrorCode::SelfTransfer);
+    CHECK_EQ(engine.transfer("alice", "zero", 0).error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(engine.transfer("alice", "zero", -1).error().code, ErrorCode::InvalidAmount);
+    CHECK_EQ(engine.transfer("missing", "zero", 10).error().code, ErrorCode::AccountNotFound);
+    CHECK_EQ(engine.transfer("alice", "missing", 10).error().code, ErrorCode::AccountNotFound);
+    CHECK_EQ(engine.transfer("alice", "zero", 101).error().code, ErrorCode::InsufficientFunds);
+
+    // INT64_MAX overflow check leaves balances and ledger intact.
+    const int64_t kMax = std::numeric_limits<int64_t>::max();
+    CHECK_TRUE(engine.create_account("whale", kMax).ok());
+    auto overflow_res = engine.transfer("alice", "whale", 1);
+    CHECK_TRUE(!overflow_res.ok());
+    CHECK_EQ(overflow_res.error().code, ErrorCode::AmountOverflow);
+    CHECK_EQ(engine.get_balance("alice").value().balance_minor, int64_t{100});
+    CHECK_EQ(engine.get_balance("whale").value().balance_minor, kMax);
+
+    auto v = engine.verify_ledger();
+    CHECK_TRUE(v.ok());
+    CHECK_TRUE(v.value().valid);
+    CHECK_EQ(v.value().checked_count, int64_t{2});  // alice + whale OPENING rows only.
+}
+
+void test_double_spend_stress_10_threads() {
+    TempDbFile temp("double_spend");
+    const auto cfg = make_test_config(temp.str());
+    auto repo_res = SqliteLedgerRepository::open(cfg.db_path, cfg.read_pool_size);
+    CHECK_TRUE(repo_res.ok());
+    ledger::LedgerEngine engine(std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())), cfg);
+
+    CHECK_TRUE(engine.create_account("src", 1000).ok());
+    CHECK_TRUE(engine.create_account("dst", 0).ok());
+
+    constexpr std::size_t kThreads = 10;
+    StartBarrier barrier(kThreads);
+    std::atomic<int> succeeded{0};
+    std::atomic<int> insufficient{0};
+    std::atomic<int> other_errors{0};
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (std::size_t i = 0; i < kThreads; ++i) {
+        workers.emplace_back([&]() {
+            barrier.arrive_and_wait();
+            auto res = engine.transfer("src", "dst", 200);
+            if (res.ok()) {
+                ++succeeded;
+            } else if (res.error().code == ErrorCode::InsufficientFunds) {
+                ++insufficient;
+            } else {
+                ++other_errors;
+            }
+        });
+    }
+    for (auto& t : workers) {
+        t.join();
+    }
+
+    CHECK_EQ(succeeded.load(), 5);
+    CHECK_EQ(insufficient.load(), 5);
+    CHECK_EQ(other_errors.load(), 0);
+    CHECK_EQ(engine.get_balance("src").value().balance_minor, int64_t{0});
+    CHECK_EQ(engine.get_balance("dst").value().balance_minor, int64_t{1000});
+
+    auto verify = engine.verify_ledger();
+    CHECK_TRUE(verify.ok());
+    CHECK_TRUE(verify.value().valid);
+    CHECK_EQ(verify.value().checked_count, int64_t{6});  // 1 OPENING + 5 TRANSFER.
+}
+
+void test_deadlock_bidirectional_stress() {
+    TempDbFile temp("deadlock");
+    const auto cfg = make_test_config(temp.str());
+    auto repo_res = SqliteLedgerRepository::open(cfg.db_path, cfg.read_pool_size);
+    CHECK_TRUE(repo_res.ok());
+    ledger::LedgerEngine engine(std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())), cfg);
+
+    const auto [acct_a, acct_b] = find_colliding_stripe_accounts();
+    CHECK_EQ(ledger::LedgerEngine::stripe_index(acct_a), ledger::LedgerEngine::stripe_index(acct_b));
+    const std::string acct_c = "acct_c_other";
+
+    constexpr int64_t kSeed = 100000;
+    CHECK_TRUE(engine.create_account(acct_a, kSeed).ok());
+    CHECK_TRUE(engine.create_account(acct_b, kSeed).ok());
+    CHECK_TRUE(engine.create_account(acct_c, kSeed).ok());
+
+    const std::vector<std::pair<std::string, std::string>> routes = {
+        {acct_a, acct_b}, {acct_b, acct_a},
+        {acct_a, acct_b}, {acct_b, acct_a},
+        {acct_b, acct_c}, {acct_c, acct_b},
+        {acct_c, acct_a}, {acct_a, acct_c},
+    };
+
+    StartBarrier barrier(routes.size());
+    std::atomic<int> unexpected_errors{0};
+    std::vector<std::thread> threads;
+    threads.reserve(routes.size());
+
+    for (const auto& route : routes) {
+        threads.emplace_back([&, route]() {
+            barrier.arrive_and_wait();
+            for (int iter = 0; iter < 25; ++iter) {
+                auto res = engine.transfer(route.first, route.second, 100);
+                if (!res.ok() && res.error().code != ErrorCode::InsufficientFunds) {
+                    ++unexpected_errors;
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    CHECK_EQ(unexpected_errors.load(), 0);
+    const int64_t total =
+        engine.get_balance(acct_a).value().balance_minor +
+        engine.get_balance(acct_b).value().balance_minor +
+        engine.get_balance(acct_c).value().balance_minor;
+    CHECK_EQ(total, int64_t{kSeed * 3});
+
+    auto verify = engine.verify_ledger();
+    CHECK_TRUE(verify.ok());
+    CHECK_TRUE(verify.value().valid);
+    CHECK_EQ(verify.value().checked_count, int64_t{3 + 200});
+}
+
+void seed_three_tx_ledger(const std::string& db_path) {
+    const auto cfg = make_test_config(db_path);
+    auto repo_res = SqliteLedgerRepository::open(db_path, cfg.read_pool_size);
+    CHECK_TRUE(repo_res.ok());
+    ledger::LedgerEngine engine(std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())), cfg);
+
+    CHECK_TRUE(engine.create_account("alice", 1000).ok());       // tx 1 (OPENING)
+    CHECK_TRUE(engine.create_account("bob", 0).ok());            // no tx
+    CHECK_TRUE(engine.transfer("alice", "bob", 200).ok());       // tx 2
+    CHECK_TRUE(engine.transfer("alice", "bob", 300).ok());       // tx 3
+    CHECK_TRUE(engine.verify_ledger().value().valid);
+}
+
+void test_hash_chain_tamper_detection() {
+    // 1. Field modification (amount_minor) on tx 2 -> HashMismatch at tx_id 2.
+    {
+        TempDbFile temp("tamper_amount");
+        seed_three_tx_ledger(temp.str());
+        {
+            auto db_res = SqliteDb::open(temp.str(), SQLITE_OPEN_READWRITE);
+            CHECK_TRUE(db_res.ok());
+            CHECK_TRUE(db_res.value().exec("UPDATE transactions SET amount_minor = 999 WHERE id = 2;").ok());
+        }
+        auto repo_res = SqliteLedgerRepository::open(temp.str(), 2);
+        CHECK_TRUE(repo_res.ok());
+        ledger::LedgerEngine engine(
+            std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())),
+            make_test_config(temp.str())
+        );
+        auto v = engine.verify_ledger();
+        CHECK_TRUE(v.ok());
+        CHECK_TRUE(!v.value().valid);
+        CHECK_EQ(*v.value().failed_tx_id, int64_t{2});
+        CHECK_EQ(*v.value().reason, ledger::VerifyFailureReason::HashMismatch);
+    }
+
+    // 2. Status / flag_reason edit on tx 2 -> HashMismatch at tx_id 2.
+    {
+        TempDbFile temp("tamper_status");
+        seed_three_tx_ledger(temp.str());
+        {
+            auto db_res = SqliteDb::open(temp.str(), SQLITE_OPEN_READWRITE);
+            CHECK_TRUE(db_res.ok());
+            CHECK_TRUE(
+                db_res.value()
+                    .exec("UPDATE transactions SET status = 'FLAGGED', flag_reason = 'HIGH_AMOUNT' WHERE id = 2;")
+                    .ok()
+            );
+        }
+        auto repo_res = SqliteLedgerRepository::open(temp.str(), 2);
+        CHECK_TRUE(repo_res.ok());
+        ledger::LedgerEngine engine(
+            std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())),
+            make_test_config(temp.str())
+        );
+        auto v = engine.verify_ledger();
+        CHECK_TRUE(v.ok());
+        CHECK_TRUE(!v.value().valid);
+        CHECK_EQ(*v.value().failed_tx_id, int64_t{2});
+        CHECK_EQ(*v.value().reason, ledger::VerifyFailureReason::HashMismatch);
+    }
+
+    // 3. Delete middle row (tx 2) -> PrevHashMismatch at tx_id 3.
+    {
+        TempDbFile temp("tamper_delete_mid");
+        seed_three_tx_ledger(temp.str());
+        {
+            auto db_res = SqliteDb::open(temp.str(), SQLITE_OPEN_READWRITE);
+            CHECK_TRUE(db_res.ok());
+            CHECK_TRUE(db_res.value().exec("DELETE FROM transactions WHERE id = 2;").ok());
+        }
+        auto repo_res = SqliteLedgerRepository::open(temp.str(), 2);
+        CHECK_TRUE(repo_res.ok());
+        ledger::LedgerEngine engine(
+            std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())),
+            make_test_config(temp.str())
+        );
+        auto v = engine.verify_ledger();
+        CHECK_TRUE(v.ok());
+        CHECK_TRUE(!v.value().valid);
+        CHECK_EQ(*v.value().failed_tx_id, int64_t{3});
+        CHECK_EQ(*v.value().reason, ledger::VerifyFailureReason::PrevHashMismatch);
+    }
+
+    // 4. Delete genesis row (tx 1) -> GenesisMismatch at tx_id 2.
+    {
+        TempDbFile temp("tamper_delete_genesis");
+        seed_three_tx_ledger(temp.str());
+        {
+            auto db_res = SqliteDb::open(temp.str(), SQLITE_OPEN_READWRITE);
+            CHECK_TRUE(db_res.ok());
+            CHECK_TRUE(db_res.value().exec("DELETE FROM transactions WHERE id = 1;").ok());
+        }
+        auto repo_res = SqliteLedgerRepository::open(temp.str(), 2);
+        CHECK_TRUE(repo_res.ok());
+        ledger::LedgerEngine engine(
+            std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())),
+            make_test_config(temp.str())
+        );
+        auto v = engine.verify_ledger();
+        CHECK_TRUE(v.ok());
+        CHECK_TRUE(!v.value().valid);
+        CHECK_EQ(*v.value().failed_tx_id, int64_t{2});
+        CHECK_EQ(*v.value().reason, ledger::VerifyFailureReason::GenesisMismatch);
+    }
+}
+
+void test_aml_threshold_velocity_and_rollback() {
+    TempDbFile temp("aml_rules");
+    ledger::EngineConfig cfg = make_test_config(temp.str());
+    cfg.high_amount_threshold_minor = 500;
+    cfg.max_tx_per_window = 3;
+    cfg.velocity_window_ms = 60000;
+
+    std::atomic<int64_t> fake_now{1700000000000};
+    auto fake_clock = [&fake_now]() -> int64_t { return fake_now.load(); };
+
+    auto repo_res = SqliteLedgerRepository::open(cfg.db_path, cfg.read_pool_size);
+    CHECK_TRUE(repo_res.ok());
+    ledger::LedgerEngine engine(
+        std::shared_ptr<ledger::storage::ILedgerRepository>(std::move(repo_res.value())),
+        cfg,
+        fake_clock
+    );
+
+    CHECK_TRUE(engine.create_account("alice", 5000).ok());
+    CHECK_TRUE(engine.create_account("bob", 0).ok());
+
+    // Exact threshold (500) -> CLEARED.
+    auto t1 = engine.transfer("alice", "bob", 500);
+    CHECK_TRUE(t1.ok());
+    CHECK_EQ(t1.value().tx.status, TxStatus::Cleared);
+    CHECK_TRUE(!t1.value().tx.flag_reason.has_value());
+
+    // Above threshold (501) -> HIGH_AMOUNT.
+    auto t2 = engine.transfer("alice", "bob", 501);
+    CHECK_TRUE(t2.ok());
+    CHECK_EQ(t2.value().tx.status, TxStatus::Flagged);
+    CHECK_EQ(*t2.value().tx.flag_reason, std::string("HIGH_AMOUNT"));
+
+    // Failed transfer (insufficient funds) must NOT count toward velocity.
+    auto fail_tx = engine.transfer("alice", "bob", 999999);
+    CHECK_TRUE(!fail_tx.ok());
+    CHECK_EQ(fail_tx.error().code, ErrorCode::InsufficientFunds);
+
+    // 3rd valid transfer (prior count = 2 < 3) -> CLEARED.
+    auto t3 = engine.transfer("alice", "bob", 100);
+    CHECK_TRUE(t3.ok());
+    CHECK_EQ(t3.value().tx.status, TxStatus::Cleared);
+
+    // 4th valid transfer at +59s (prior count = 3 >= 3) -> HIGH_VELOCITY.
+    fake_now.store(1700000000000 + 59000);
+    auto t4 = engine.transfer("alice", "bob", 100);
+    CHECK_TRUE(t4.ok());
+    CHECK_EQ(t4.value().tx.status, TxStatus::Flagged);
+    CHECK_EQ(*t4.value().tx.flag_reason, std::string("HIGH_VELOCITY"));
+
+    // 5th valid transfer at +59s exceeding threshold too -> HIGH_AMOUNT,HIGH_VELOCITY.
+    auto t5 = engine.transfer("alice", "bob", 600);
+    CHECK_TRUE(t5.ok());
+    CHECK_EQ(t5.value().tx.status, TxStatus::Flagged);
+    CHECK_EQ(*t5.value().tx.flag_reason, std::string("HIGH_AMOUNT,HIGH_VELOCITY"));
+
+    // Advance to +61s: t1, t2, t3 expired; only t4 and t5 remain (prior = 2 < 3) -> CLEARED.
+    fake_now.store(1700000000000 + 61000);
+    auto t6 = engine.transfer("alice", "bob", 100);
+    CHECK_TRUE(t6.ok());
+    CHECK_EQ(t6.value().tx.status, TxStatus::Cleared);
+
+    // FLAGS returns exact 3 flagged rows newest-first (t5, t4, t2).
+    auto flags = engine.get_flags(10);
+    CHECK_TRUE(flags.ok());
+    CHECK_EQ(flags.value().size(), std::size_t{3});
+    CHECK_EQ(flags.value()[0].id, t5.value().tx.id);
+    CHECK_EQ(*flags.value()[0].flag_reason, std::string("HIGH_AMOUNT,HIGH_VELOCITY"));
+    CHECK_EQ(flags.value()[1].id, t4.value().tx.id);
+    CHECK_EQ(*flags.value()[1].flag_reason, std::string("HIGH_VELOCITY"));
+    CHECK_EQ(flags.value()[2].id, t2.value().tx.id);
+    CHECK_EQ(*flags.value()[2].flag_reason, std::string("HIGH_AMOUNT"));
+
+    auto verify = engine.verify_ledger();
+    CHECK_TRUE(verify.ok());
+    CHECK_TRUE(verify.value().valid);
+    CHECK_EQ(verify.value().checked_count, int64_t{7});  // 1 OPENING + 6 TRANSFER.
+}
+
 void run_test(const char* name, void (*fn)()) {
     try {
         fn();
@@ -535,11 +933,16 @@ int main() {
     run_test("sha256_incremental_matches_oneshot", test_sha256_incremental_matches_oneshot);
     run_test("hash_chain_canonical_serialization_and_ambiguity", test_hash_chain_canonical_serialization_and_ambiguity);
     run_test("constant_time_hex_equal", test_constant_time_hex_equal);
+    run_test("engine_validation_and_overflow", test_engine_validation_and_overflow);
+    run_test("double_spend_stress_10_threads", test_double_spend_stress_10_threads);
+    run_test("deadlock_bidirectional_stress", test_deadlock_bidirectional_stress);
+    run_test("hash_chain_tamper_detection", test_hash_chain_tamper_detection);
+    run_test("aml_threshold_velocity_and_rollback", test_aml_threshold_velocity_and_rollback);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";
         return 1;
     }
-    std::cout << "All Phase 1-2 tests passed.\n";
+    std::cout << "All Phase 1-3 tests passed.\n";
     return 0;
 }
