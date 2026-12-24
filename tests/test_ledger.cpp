@@ -1,6 +1,8 @@
 #include "common/error.hpp"
 #include "common/time_util.hpp"
 #include "common/types.hpp"
+#include "crypto/hash_chain.hpp"
+#include "crypto/sha256.hpp"
 #include "storage/sqlite_ledger_repository.hpp"
 #include "storage/sqlite_raii.hpp"
 
@@ -368,6 +370,148 @@ void test_in_memory_single_connection_fallback() {
     CHECK_TRUE(!repo.get_account("mem2").ok());
 }
 
+void test_sha256_fips_vectors_and_boundaries() {
+    using ledger::crypto::Sha256;
+
+    // Official FIPS 180-4 vectors
+    CHECK_EQ(
+        Sha256::hex(""),
+        std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    );
+    CHECK_EQ(
+        Sha256::hex("abc"),
+        std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    CHECK_EQ(
+        Sha256::hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    );
+    CHECK_EQ(
+        Sha256::hex(
+            "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+            "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+        ),
+        std::string("cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1")
+    );
+
+    // Padding boundaries: 55, 56, 63, 64, 65, 119, 128 bytes
+    CHECK_EQ(
+        Sha256::hex(std::string(55, 'a')),
+        std::string("9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318")
+    );
+    CHECK_EQ(
+        Sha256::hex(std::string(56, 'a')),
+        std::string("b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a")
+    );
+    CHECK_EQ(
+        Sha256::hex(std::string(63, 'a')),
+        std::string("7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34")
+    );
+    CHECK_EQ(
+        Sha256::hex(std::string(64, 'a')),
+        std::string("ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")
+    );
+    CHECK_EQ(
+        Sha256::hex(std::string(65, 'a')),
+        std::string("635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0")
+    );
+    CHECK_EQ(
+        Sha256::hex(std::string(119, 'a')),
+        std::string("31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb")
+    );
+    CHECK_EQ(
+        Sha256::hex(std::string(128, 'a')),
+        std::string("6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e")
+    );
+
+    // 1,000,000 'a' bytes (large multi-block NIST vector)
+    Sha256 hasher;
+    const std::string chunk(1000, 'a');
+    for (int i = 0; i < 1000; ++i) {
+        hasher.update(chunk);
+    }
+    CHECK_EQ(
+        hasher.final_hex(),
+        std::string("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+    );
+
+    // Reuse after final() produces exact clean digest.
+    hasher.update("abc");
+    CHECK_EQ(
+        hasher.final_hex(),
+        std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+}
+
+void test_sha256_incremental_matches_oneshot() {
+    using ledger::crypto::Sha256;
+
+    std::string payload;
+    payload.reserve(300);
+    for (int i = 0; i < 300; ++i) {
+        payload.push_back(static_cast<char>('!' + (i % 90)));
+    }
+    const std::string expected = Sha256::hex(payload);
+
+    for (std::size_t step : {std::size_t{1}, std::size_t{3}, std::size_t{7}, std::size_t{13}, std::size_t{64}}) {
+        Sha256 hasher;
+        for (std::size_t pos = 0; pos < payload.size(); pos += step) {
+            hasher.update(std::string_view(payload).substr(pos, step));
+        }
+        CHECK_EQ(hasher.final_hex(), expected);
+    }
+}
+
+void test_hash_chain_canonical_serialization_and_ambiguity() {
+    using ledger::crypto::compute_transaction_hash;
+    using ledger::crypto::serialize_transaction_v1;
+
+    const std::string prev = fake_hex64('0');
+    const std::string s_open = serialize_transaction_v1(
+        1, "GENESIS", TxType::Opening, std::nullopt, "alice", 1000, TxStatus::Cleared, std::nullopt, 1700000000000
+    );
+    CHECK_EQ(
+        s_open,
+        std::string("v1|id=1|prev=GENESIS|type=OPENING|from=0:|to=5:alice|amount=1000|status=CLEARED|reason=0:|ts=1700000000000")
+    );
+
+    const std::string s_transfer_a = serialize_transaction_v1(
+        2, prev, TxType::Transfer, std::string_view("ab"), "c", 250, TxStatus::Flagged, std::string_view("HIGH_AMOUNT"), 1700000000001
+    );
+    const std::string s_transfer_b = serialize_transaction_v1(
+        2, prev, TxType::Transfer, std::string_view("a"), "bc", 250, TxStatus::Flagged, std::string_view("HIGH_AMOUNT"), 1700000000001
+    );
+    CHECK_TRUE(s_transfer_a != s_transfer_b);
+    CHECK_TRUE(ledger::crypto::Sha256::hex(s_transfer_a) != ledger::crypto::Sha256::hex(s_transfer_b));
+
+    ledger::Transaction tx{
+        2, prev, "", TxType::Transfer, std::string("ab"), "c", 250, TxStatus::Flagged, std::string("HIGH_AMOUNT"), 1700000000001
+    };
+    NewTransaction new_tx{
+        2, prev, "", TxType::Transfer, std::string("ab"), "c", 250, TxStatus::Flagged, std::string("HIGH_AMOUNT"), 1700000000001
+    };
+    CHECK_EQ(compute_transaction_hash(tx), compute_transaction_hash(new_tx));
+    CHECK_EQ(compute_transaction_hash(tx).size(), ledger::kSha256HexLength);
+}
+
+void test_constant_time_hex_equal() {
+    using ledger::crypto::constant_time_hex_equal;
+
+    const std::string a = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const std::string same = a;
+    std::string one_char_diff = a;
+    one_char_diff.back() = 'e';
+    std::string upper_diff = a;
+    upper_diff[0] = 'B';
+    const std::string shorter = a.substr(0, a.size() - 1);
+
+    CHECK_TRUE(constant_time_hex_equal(a, same));
+    CHECK_TRUE(!constant_time_hex_equal(a, one_char_diff));
+    CHECK_TRUE(!constant_time_hex_equal(a, upper_diff));
+    CHECK_TRUE(!constant_time_hex_equal(a, shorter));
+    CHECK_TRUE(constant_time_hex_equal("", ""));
+}
+
 void run_test(const char* name, void (*fn)()) {
     try {
         fn();
@@ -387,11 +531,15 @@ int main() {
     run_test("check_and_foreign_key_constraints", test_check_and_foreign_key_constraints);
     run_test("transactions_history_flags_and_ordered_scan", test_transactions_history_flags_and_ordered_scan);
     run_test("in_memory_single_connection_fallback", test_in_memory_single_connection_fallback);
+    run_test("sha256_fips_vectors_and_boundaries", test_sha256_fips_vectors_and_boundaries);
+    run_test("sha256_incremental_matches_oneshot", test_sha256_incremental_matches_oneshot);
+    run_test("hash_chain_canonical_serialization_and_ambiguity", test_hash_chain_canonical_serialization_and_ambiguity);
+    run_test("constant_time_hex_equal", test_constant_time_hex_equal);
 
     if (g_failures > 0) {
         std::cerr << g_failures << " test(s) failed.\n";
         return 1;
     }
-    std::cout << "All Phase 1 tests passed.\n";
+    std::cout << "All Phase 1-2 tests passed.\n";
     return 0;
 }

@@ -94,8 +94,8 @@ set(LEDGER_CORE_SOURCES
     src/storage/sqlite_ledger_repository.cpp
 
     # Phase 2: crypto/
-    # src/crypto/sha256.cpp
-    # src/crypto/hash_chain.cpp
+    src/crypto/sha256.cpp
+    src/crypto/hash_chain.cpp
 
     # Phase 3: aml/ & engine/
     # src/aml/compliance_rules.cpp
