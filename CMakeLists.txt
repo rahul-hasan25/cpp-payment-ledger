@@ -98,7 +98,7 @@ set(LEDGER_CORE_SOURCES
     src/crypto/hash_chain.cpp
 
     # Phase 3: aml/ & engine/
-    # src/aml/compliance_rules.cpp
+    src/aml/compliance_rules.cpp
     # src/engine/ledger_engine.cpp
 
     # Phase 4: protocol/
