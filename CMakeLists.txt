@@ -107,10 +107,10 @@ set(LEDGER_CORE_SOURCES
     src/protocol/command_dispatcher.cpp
 
     # Phase 5: net/
-    # src/net/socket.cpp
-    # src/net/line_reader.cpp
-    # src/net/thread_pool.cpp
-    # src/net/tcp_server.cpp
+    src/net/socket.cpp
+    src/net/line_reader.cpp
+    src/net/thread_pool.cpp
+    src/net/tcp_server.cpp
 )
 
 if(LEDGER_CORE_SOURCES)
